@@ -48,11 +48,16 @@ py kai.py --serve
 
 Open the printed URL on your phone (same Wi-Fi/hotspot, or replace the IP with your laptop's Tailscale IP to use it anywhere). The token changes every run — do not share the URL.
 
+## Voice
+
+- `/voice` — Kai speaks replies aloud (Windows built-in speech, offline)
+- `/listen` — speak to Kai (needs `py -m pip install SpeechRecognition sounddevice numpy`)
+
 ## Roadmap
 
 - [x] Automatic browsing in normal chat (auto-detect links & current-info questions)
 - [x] Phone companion via Tailscale (`py kai.py --serve`, token-protected web chat)
-- [ ] Voice input/output
+- [x] Voice input/output (`/voice` speaks replies via Windows SAPI, `/listen` records from the mic)
 
 ## License
 

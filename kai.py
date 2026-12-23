@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Kai v2.2 - a beautiful terminal interface for Hemanth's local Ollama model.
+Kai v2.3 - a beautiful terminal interface for Hemanth's local Ollama model.
 
 Usage:
     py kai.py --fast              # thinking off, everyday chat
@@ -235,7 +235,7 @@ def show_header(think: bool, animate: bool = True) -> None:
     info.add_column(style="rgb(168,85,247)")
     info.add_column(style="dim")
     info.add_column()
-    info.add_row("◉", "Model", Text("KAI Core v2.2", style="bold white"))
+    info.add_row("◉", "Model", Text("KAI Core v2.3", style="bold white"))
     info.add_row("⚡", "Mode", Text(mode_label, style="white"))
     info.add_row("◎", "Access", Text("Local • Private", style="white"))
     info.add_row("☺", "Status", status)
@@ -722,6 +722,120 @@ def remember_fact(fact: str) -> bool:
 
 
 
+
+# ---------- Voice output (v2.3) ----------
+# /voice toggles Kai speaking replies aloud using Windows' built-in
+# speech engine (SAPI). No extra installs, works offline.
+
+voice_on = False
+
+
+def speak(text: str) -> None:
+    """Speak text aloud via Windows SAPI. Silent no-op elsewhere."""
+    clean = re.sub(r"```.*?```", " code block ", text, flags=re.DOTALL)
+    clean = re.sub(r"[*_`#>\[\]()]", "", clean)
+    clean = re.sub(r"https?://\S+", "link", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()[:1200]
+    if not clean:
+        return
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$s.Rate = 1; "
+        f"$s.Speak('{clean.replace(chr(39), chr(39) * 2)}')"
+    )
+    try:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-Command", script],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+
+def listen_once() -> str:
+    """Record from the mic and transcribe.
+
+    Uses sounddevice (prebuilt wheels, no compiler needed) to record,
+    and SpeechRecognition for transcription.
+    Install once: py -m pip install SpeechRecognition sounddevice numpy
+    """
+    try:
+        import numpy as np
+        import sounddevice as sd
+        import speech_recognition as sr
+    except ImportError:
+        notice(
+            "Voice input needs three packages. Run this once in PowerShell:\n"
+            "[bold]py -m pip install SpeechRecognition sounddevice numpy[/bold]\n"
+            "Then restart Kai and use /listen again.", "yellow")
+        return ""
+
+    sample_rate = 16000
+    seconds = 8
+
+    # Pick the laptop mic array (WASAPI) over the default device, which
+    # on many laptops is an empty headset jack that records silence.
+    device = None
+    channels = 1
+    try:
+        wasapi = None
+        for index, info in enumerate(sd.query_devices()):
+            if info["max_input_channels"] < 1:
+                continue
+            host = sd.query_hostapis(info["hostapi"])["name"]
+            if "WASAPI" in host and "Microphone Array" in info["name"]:
+                # WASAPI only accepts the device's native sample rate.
+                wasapi = (index, min(info["max_input_channels"], 4),
+                          int(info["default_samplerate"]))
+                break
+        if wasapi:
+            device, channels, sample_rate = wasapi
+    except Exception:
+        pass
+
+    try:
+        notice("Listening... speak now (8 seconds).", "magenta")
+        recording = sd.rec(int(seconds * sample_rate),
+                           samplerate=sample_rate, channels=channels,
+                           dtype="int16", device=device)
+        sd.wait()
+    except Exception as error:
+        notice(f"Microphone problem: {error}", "red")
+        return ""
+
+    # Keep only the loudest channel (arrays/jacks often have dead ones).
+    if recording.ndim == 2 and recording.shape[1] > 1:
+        peaks = abs(recording).max(axis=0)
+        recording = recording[:, int(peaks.argmax())]
+    recording = recording.reshape(-1, 1)
+
+    # Normalise quiet recordings so the recogniser can hear them,
+    # and report the mic level so silence is obvious.
+    peak = int(abs(recording).max()) if recording.size else 0
+    notice(f"Mic level: {peak}/32767", "dim")
+    if peak < 300:
+        notice("That was almost silent - wrong mic selected, muted, or "
+               "Windows mic privacy is blocking Python. Check Settings > "
+               "Privacy > Microphone, and your default input device.", "yellow")
+        return ""
+    if peak < 12000:
+        gain = 24000 / peak
+        recording = (recording.astype("float32") * gain).clip(-32767, 32767)
+        recording = recording.astype("int16")
+
+    audio = sr.AudioData(recording.tobytes(), sample_rate, 2)
+    recogniser = sr.Recognizer()
+    try:
+        with console.status("[magenta]Transcribing...[/magenta]"):
+            return recogniser.recognize_google(
+                audio, language="en-IN").strip()
+    except Exception:
+        notice("Could not understand that. Try again, a bit slower and "
+               "closer to the mic. (Voice input needs internet.)", "yellow")
+        return ""
+
 VISUALS_DIR = Path.home() / "KaiVisuals"
 
 
@@ -995,7 +1109,7 @@ def ask(session, think: bool) -> str:
 
 
 def main() -> int:
-    global theme_index
+    global theme_index, voice_on
     parser = argparse.ArgumentParser(description="Kai local terminal AI")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--fast", action="store_true",
@@ -1036,6 +1150,8 @@ def main() -> int:
         if answer:
             messages.append({"role": "assistant", "content": answer})
             reply_stats.append(stats_data)
+            if voice_on:
+                speak(answer)
         else:
             messages.pop()
 
@@ -1057,6 +1173,8 @@ def main() -> int:
             console.print(
                 Panel(
                     "/mode        switch between FAST and THINKING\n"
+                    "/voice       toggle Kai speaking replies aloud\n"
+                    "/listen      speak to Kai with your microphone\n"
                     "/theme       change Kai's accent colour\n"
                     "/animate     replay the 3D logo intro\n"
                     "/visual <topic> generate a visual explanation page and open it\n"
@@ -1081,6 +1199,18 @@ def main() -> int:
                     padding=(0, 2),
                 )
             )
+            continue
+        if command == "/voice":
+            voice_on = not voice_on
+            label = "ON - Kai will speak replies" if voice_on else "OFF"
+            notice(f"Voice output: [bold]{label}[/bold]", "magenta")
+            if voice_on:
+                speak("Voice on. I am Kai, nice to meet you properly, Hemanth.")
+            continue
+        if command == "/listen":
+            heard = listen_once()
+            if heard:
+                ask_kai(heard, heard + build_live_context(heard))
             continue
         if command == "/mode":
             think = not think
@@ -1254,6 +1384,8 @@ def main() -> int:
         if answer:
             messages.append({"role": "assistant", "content": answer})
             reply_stats.append(stats_data)
+            if voice_on:
+                speak(answer)
         else:
             messages.pop()
 

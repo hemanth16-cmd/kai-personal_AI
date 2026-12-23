@@ -1,3 +1,6 @@
 prompt_toolkit
 rich
 requests
+SpeechRecognition
+sounddevice
+numpy
