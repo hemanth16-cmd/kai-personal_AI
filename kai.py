@@ -173,11 +173,15 @@ def accent() -> str:
 
 def greeting() -> str:
     hour = datetime.now().hour
+    if hour < 4:
+        return "Still awake"
     if hour < 12:
         return "Good morning"
     if hour < 17:
         return "Good afternoon"
-    return "Good evening"
+    if hour < 21:
+        return "Good evening"
+    return "Good night"
 
 
 def ollama_status() -> tuple[bool, bool]:
@@ -278,8 +282,11 @@ def show_header(think: bool, animate: bool = True) -> None:
     ):
         console.print(f"[bold rgb(34,211,238)]>[/bold rgb(34,211,238)]  {line}")
     console.print()
+    now = datetime.now()
     console.print(
-        f"[dim]{greeting()}, {USER_NAME}  •  /help  /mode  /theme  /animate  /clear  /bye[/dim]"
+        f"[dim]{greeting()}, {USER_NAME}  •  "
+        f"{now:%a %d %b %Y}  •  {now:%I:%M %p}  •  "
+        f"/help  /mode  /theme  /animate  /clear  /bye[/dim]"
     )
     console.print()
 
