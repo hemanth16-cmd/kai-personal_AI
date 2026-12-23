@@ -1,0 +1,986 @@
+#!/usr/bin/env python3
+"""
+Kai v2 Final - a beautiful terminal interface for Hemanth's local Ollama model.
+
+Usage:
+    py kai.py --fast              # thinking off, everyday chat
+    py kai.py --think             # thinking on, hard problems
+    py kai.py --fast "question"   # one-shot answer, then exit
+
+Requires:  py -m pip install rich prompt_toolkit
+Ollama must be running with a model named "kai".
+"""
+
+import argparse
+import html as html_lib
+import json
+import math
+import os
+import webbrowser
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+from rich.columns import Columns
+from rich.console import Console, Group
+from rich.live import Live
+from rich.markdown import Markdown
+from rich.align import Align
+from rich.panel import Panel
+from rich.spinner import Spinner
+from rich.table import Table
+from rich.text import Text
+
+try:
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
+    from prompt_toolkit.formatted_text import HTML
+    from prompt_toolkit.history import FileHistory
+    from prompt_toolkit.styles import Style
+
+    HAS_PROMPT_TOOLKIT = True
+except ImportError:
+    HAS_PROMPT_TOOLKIT = False
+
+OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
+OLLAMA_TAGS_URL = "http://localhost:11434/api/tags"
+MODEL = "kai"
+USER_NAME = "Hemanth"
+
+console = Console()
+
+# Kai's logo: a big striped K with an orbit swoosh and sparkle,
+# next to a striped gradient KAI wordmark. Blue stays the main colour,
+# Blue stays the main colour, purple/magenta matching.
+FONT = {
+    "K": ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+    "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "I": ["11111", "00100", "00100", "00100", "00100", "00100", "11111"],
+}
+
+# purple -> blue -> cyan
+GRADIENT_STOPS = [(168, 85, 247), (99, 102, 241), (59, 130, 246), (34, 211, 238)]
+
+
+def gradient_colour(position: float) -> str:
+    """position 0..1 across the artwork -> an rgb() style string."""
+    position = max(0.0, min(1.0, position))
+    scaled = position * (len(GRADIENT_STOPS) - 1)
+    index = min(int(scaled), len(GRADIENT_STOPS) - 2)
+    frac = scaled - index
+    a, b = GRADIENT_STOPS[index], GRADIENT_STOPS[index + 1]
+    r, g, bl = (round(a[i] + (b[i] - a[i]) * frac) for i in range(3))
+    return f"rgb({r},{g},{bl})"
+
+
+def cyclic_colour(position: float) -> str:
+    """Gradient that wraps smoothly, so it can flow forever."""
+    stops = GRADIENT_STOPS + [GRADIENT_STOPS[0]]
+    position = position % 1.0
+    scaled = position * (len(stops) - 1)
+    index = min(int(scaled), len(stops) - 2)
+    frac = scaled - index
+    a, b = stops[index], stops[index + 1]
+    r, g, bl = (round(a[i] + (b[i] - a[i]) * frac) for i in range(3))
+    return f"rgb({r},{g},{bl})"
+
+
+def _draw_word(canvas, word, x0, y0, phase, pixel_width=2):
+    height, width = len(canvas), len(canvas[0])
+    # 3D extrusion: dark purple shadow copies stepping down-right.
+    for depth in (3, 2, 1):
+        shade = {3: "rgb(46,16,101)", 2: "rgb(76,29,149)", 1: "rgb(109,40,217)"}[depth]
+        x = x0 + depth
+        for ch in word:
+            for row_index, row in enumerate(FONT[ch]):
+                for col, bit in enumerate(row):
+                    if bit == "1":
+                        for px in range(pixel_width):
+                            cx, cy = x + col * pixel_width + px, y0 + row_index + 1
+                            if 0 <= cx < width and 0 <= cy < height:
+                                canvas[cy][cx] = ("▓", shade)
+            x += 5 * pixel_width + 2
+    # Bright striped face with a gradient wave flowing across it.
+    total = len(word) * (5 * pixel_width + 2)
+    x = x0
+    for ch in word:
+        for row_index, row in enumerate(FONT[ch]):
+            for col, bit in enumerate(row):
+                if bit == "1":
+                    glyph = "█" if row_index % 2 == 0 else "▬"
+                    for px in range(pixel_width):
+                        cx, cy = x + col * pixel_width + px, y0 + row_index
+                        if 0 <= cx < width and 0 <= cy < height:
+                            pos = (cx - x0) / total + phase * 0.06
+                            canvas[cy][cx] = (glyph, f"bold {cyclic_colour(pos)}")
+        x += 5 * pixel_width + 2
+
+
+def render_art(phase: float, wide: bool = True) -> Text:
+    """Animated 3D K logo + KAI wordmark. phase advances every frame."""
+    width = 66 if wide else 40
+    height = 9
+    canvas = [[(" ", "") for _ in range(width)] for _ in range(height)]
+
+    if wide:
+        _draw_word(canvas, "K", 3, 1, phase)
+        _draw_word(canvas, "KAI", 24, 1, phase)
+        # Orbit ring around the K logo, with a sparkle travelling on it.
+        cx, cy, rx, ry = 8, 4, 8, 4
+        for step in range(40):
+            angle = step / 40 * 2 * math.pi
+            ox, oy = round(cx + rx * math.cos(angle)), round(cy + ry * math.sin(angle))
+            if 0 <= ox < width and 0 <= oy < height and canvas[oy][ox][0] == " ":
+                canvas[oy][ox] = ("·", "rgb(99,102,241)")
+        for trail in range(6):
+            angle = phase * 0.55 - trail * 0.16
+            ox, oy = round(cx + rx * math.cos(angle)), round(cy + ry * math.sin(angle))
+            if 0 <= ox < width and 0 <= oy < height:
+                if trail == 0:
+                    canvas[oy][ox] = ("✦", "bold rgb(34,211,238)")
+                elif canvas[oy][ox][0] in (" ", "·"):
+                    canvas[oy][ox] = ("•", "rgb(168,85,247)")
+        # Twinkling sparkles near the wordmark.
+        for i, (sx, sy) in enumerate(((62, 0), (58, 8), (22, 0))):
+            if int(phase * 2 + i) % 3 != 0:
+                canvas[sy][sx] = ("✦", "bold rgb(168,85,247)")
+    else:
+        _draw_word(canvas, "KAI", 2, 1, phase)
+
+    text = Text()
+    for row in canvas:
+        for char, style in row:
+            text.append(char, style=style or None)
+        text.append("\n")
+    return text
+
+
+THEMES = ["cyan", "magenta", "green", "yellow"]
+theme_index = 0
+
+
+def accent() -> str:
+    return THEMES[theme_index]
+
+
+def greeting() -> str:
+    hour = datetime.now().hour
+    if hour < 12:
+        return "Good morning"
+    if hour < 17:
+        return "Good afternoon"
+    return "Good evening"
+
+
+def ollama_status() -> tuple[bool, bool]:
+    """Return (ollama_running, kai_model_present)."""
+    try:
+        with urllib.request.urlopen(OLLAMA_TAGS_URL, timeout=2) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        names = [m.get("name", "") for m in data.get("models", [])]
+        return True, any(n == MODEL or n.startswith(MODEL + ":") for n in names)
+    except Exception:
+        return False, False
+
+
+def boot_sequence(think: bool) -> tuple[bool, bool]:
+    console.print("[bold cyan][ INFO ][/bold cyan]   Initializing KAI...")
+    time.sleep(0.25)
+    console.print("[bold cyan][ INFO ][/bold cyan]   Loading your AI companion...")
+    running, model_present = ollama_status()
+    time.sleep(0.25)
+    if running and model_present:
+        console.print("[bold green][ SUCCESS ][/bold green]  Ready.")
+    elif running:
+        console.print("[bold yellow][ WARNING ][/bold yellow]  Ollama is up, "
+                      "but the kai model is missing.")
+    else:
+        console.print("[bold red][ ERROR ][/bold red]  Ollama is not running. "
+                      "Open the Ollama app.")
+    console.print()
+    return running, model_present
+
+
+def gradient_rule() -> Text:
+    width = max(20, console.width - 2)
+    rule = Text()
+    for x in range(width):
+        rule.append("─", style=gradient_colour(x / width))
+    return rule
+
+
+def show_header(think: bool, animate: bool = True) -> None:
+    if animate:
+        running, model_present = boot_sequence(think)
+    else:
+        running, model_present = ollama_status()
+
+    mode_label = "Thinking" if think else "Fast"
+    if running and model_present:
+        status = Text("Online  ●", style="bold green")
+    elif running:
+        status = Text("Model missing  ●", style="bold yellow")
+    else:
+        status = Text("Offline  ●", style="bold red")
+
+    info = Table.grid(padding=(0, 1))
+    info.add_column(style="rgb(168,85,247)")
+    info.add_column(style="dim")
+    info.add_column()
+    info.add_row("◉", "Model", Text("KAI Core v2 Final", style="bold white"))
+    info.add_row("⚡", "Mode", Text(mode_label, style="white"))
+    info.add_row("◎", "Access", Text("Local • Private", style="white"))
+    info.add_row("☺", "Status", status)
+    info_panel = Panel(info, border_style="rgb(99,102,241)", padding=(0, 2))
+
+    wide = console.width >= 70
+    show_info_side = console.width >= 112
+
+    def header_frame(phase: float):
+        art = Group(
+            render_art(phase, wide=wide),
+            Text(" " * 24 + ">  Your AI Companion  <" if wide
+                 else ">  Your AI Companion  <",
+                 style="bold rgb(168,85,247)"),
+        )
+        if show_info_side:
+            return Columns([art, info_panel], padding=(0, 3), expand=False)
+        return art
+
+    if animate:
+        # The 3D logo intro: flowing gradient, orbiting sparkle, ~2.6s.
+        started = time.time()
+        with Live(header_frame(0), console=console,
+                  refresh_per_second=20) as live:
+            while time.time() - started < 2.6:
+                live.update(header_frame(time.time() - started))
+                time.sleep(0.05)
+    else:
+        console.print(header_frame(1.0))
+    if not show_info_side:
+        console.print(info_panel)
+
+    console.print()
+    console.print(gradient_rule())
+    console.print()
+    for line in (
+        "Knows your context.",
+        "Helps you build faster.",
+        "Always by your side.",
+    ):
+        console.print(f"[bold rgb(34,211,238)]>[/bold rgb(34,211,238)]  {line}")
+    console.print()
+    console.print(
+        f"[dim]{greeting()}, {USER_NAME}  •  /help  /mode  /theme  /animate  /clear  /bye[/dim]"
+    )
+    console.print()
+
+
+def show_user_message(question: str) -> None:
+    stamp = datetime.now().strftime("%I:%M %p")
+    width = max(30, min(console.width * 3 // 4, len(question) + 8))
+    panel = Panel(
+        Text(question, style="bold white"),
+        title=f"[bold cyan] YOU [/bold cyan][dim]• {stamp} [/dim]",
+        title_align="right",
+        border_style="cyan",
+        padding=(0, 2),
+        width=width,
+    )
+    console.print(Align.right(panel))
+    console.print()
+
+
+def stream_reply(messages: list, think: bool):
+    payload = json.dumps(
+        {"model": MODEL, "messages": messages, "stream": True, "think": think}
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        OLLAMA_CHAT_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    thinking = ""
+    answer = ""
+    stats = ""
+    stats_data = {"tokens": 0, "speed": 0.0, "elapsed": 0.0}
+    started = time.time()
+
+    def render() -> Panel:
+        parts = []
+        if thinking.strip():
+            parts.append(
+                Panel(
+                    Text(thinking.strip(), style="dim italic"),
+                    title="[magenta] thinking [/magenta]",
+                    title_align="left",
+                    border_style="magenta",
+                    padding=(0, 1),
+                )
+            )
+        if answer.strip():
+            parts.append(Markdown(answer))
+        if not parts:
+            label = "Kai is thinking deeply..." if think else "Kai is typing..."
+            parts.append(Spinner("dots", text=label, style="bright_magenta"))
+        mode = "THINKING" if think else "FAST"
+        return Panel(
+            Group(*parts),
+            title=f"[bold bright_magenta] ◆ KAI [/bold bright_magenta]"
+                  f"[dim]• {mode} [/dim]",
+            title_align="left",
+            subtitle=f"[dim]{stats}[/dim]" if stats else None,
+            subtitle_align="right",
+            border_style="bright_magenta",
+            padding=(0, 2),
+        )
+
+    try:
+        with urllib.request.urlopen(request) as response:
+            with Live(render(), console=console, refresh_per_second=12) as live:
+                for raw_line in response:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    message = chunk.get("message", {})
+                    thinking += message.get("thinking", "") or ""
+                    answer += message.get("content", "") or ""
+                    if chunk.get("done"):
+                        elapsed = time.time() - started
+                        eval_count = chunk.get("eval_count") or 0
+                        eval_ns = chunk.get("eval_duration") or 0
+                        stats_data["tokens"] = eval_count
+                        stats_data["elapsed"] = elapsed
+                        if eval_count and eval_ns:
+                            speed = eval_count / (eval_ns / 1e9)
+                            stats_data["speed"] = speed
+                            stats = f"{speed:.0f} tok/s  •  {elapsed:.1f}s  •  local"
+                        else:
+                            stats = f"{elapsed:.1f}s  •  local"
+                    live.update(render())
+    except KeyboardInterrupt:
+        console.print("[dim]stopped[/dim]")
+    except urllib.error.URLError:
+        console.print(
+            Panel(
+                "Could not reach Ollama at localhost:11434.\n"
+                "Open the Ollama app first, then run kai again.",
+                title="[red] Kai is offline [/red]",
+                border_style="red",
+                padding=(0, 2),
+            )
+        )
+        return "", stats_data
+
+    console.print()
+    return answer, stats_data
+
+
+
+CHATS_DIR = Path.home() / "KaiChats"
+
+
+def notice(text: str, colour: str = "cyan") -> None:
+    console.print(Panel(text, border_style=colour, padding=(0, 2)))
+    console.print()
+
+
+def save_chat(messages: list, name: str = "") -> None:
+    if not any(m["role"] != "system" for m in messages):
+        notice("Nothing to save yet. Chat with Kai first.", "yellow")
+        return
+    CHATS_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-") if name else ""
+    filename = f"{safe}-{stamp}.md" if safe else f"kai-chat-{stamp}.md"
+    path = CHATS_DIR / filename
+    lines = [f"# Kai chat — {datetime.now():%d %b %Y, %I:%M %p}", ""]
+    for message in messages:
+        if message["role"] == "system":
+            continue
+        who = "You" if message["role"] == "user" else "Kai"
+        lines += [f"## {who}", "", message["content"], ""]
+    path.write_text("\n".join(lines), encoding="utf-8")
+    notice(f"Saved chat to [bold]{path}[/bold]", "green")
+
+
+def list_chats() -> None:
+    if not CHATS_DIR.exists() or not any(CHATS_DIR.glob("*.md")):
+        notice("No saved chats yet. Use /save after a conversation.", "yellow")
+        return
+    files = sorted(CHATS_DIR.glob("*.md"), reverse=True)[:15]
+    listing = "\n".join(f"• {f.name}" for f in files)
+    notice(f"Saved chats in {CHATS_DIR}:\n{listing}")
+
+
+def copy_text(text: str) -> None:
+    if not text:
+        notice("Nothing to copy yet.", "yellow")
+        return
+    for command in (["clip"], ["pbcopy"], ["xclip", "-selection", "clipboard"]):
+        try:
+            subprocess.run(command, input=text.encode("utf-8"),
+                           check=True, timeout=5)
+            notice("Copied Kai's last answer to your clipboard.", "green")
+            return
+        except Exception:
+            continue
+    notice("Could not access the clipboard on this system.", "red")
+
+
+def save_last_code(answer: str, name: str = "") -> None:
+    blocks = re.findall(r"```(\w*)\n(.*?)```", answer, re.DOTALL)
+    if not blocks:
+        notice("Kai's last answer has no code block to save.", "yellow")
+        return
+    language, code = blocks[-1]
+    extensions = {"python": "py", "py": "py", "java": "java", "c": "c",
+                  "cpp": "cpp", "javascript": "js", "js": "js",
+                  "html": "html", "css": "css", "sql": "sql"}
+    ext = extensions.get(language.lower(), "txt")
+    CHATS_DIR.mkdir(parents=True, exist_ok=True)
+    filename = name if name else f"kai-code-{datetime.now():%H%M%S}.{ext}"
+    path = CHATS_DIR / filename
+    path.write_text(code.strip() + "\n", encoding="utf-8")
+    notice(f"Saved code to [bold]{path}[/bold]", "green")
+
+
+def read_attachment(raw_path: str):
+    path = Path(raw_path.strip().strip('"')).expanduser()
+    if not path.exists() or not path.is_file():
+        notice(f"File not found: {path}", "red")
+        return None
+    if path.stat().st_size > 200_000:
+        notice("That file is over 200 KB. Kai works best with smaller files.",
+               "yellow")
+        return None
+    try:
+        content = path.read_text(encoding="utf-8", errors="ignore")
+    except Exception as error:
+        notice(f"Could not read that file: {error}", "red")
+        return None
+    notice(f"Attached [bold]{path.name}[/bold] "
+           f"({len(content):,} characters). Ask your question now.", "green")
+    return path.name, content[:30_000]
+
+
+
+# ---------- Live internet features (only used when online) ----------
+
+USER_AGENT = {"User-Agent": "Mozilla/5.0 (Kai local assistant)"}
+
+
+def fetch_text(url: str, timeout: int = 12) -> str:
+    request = urllib.request.Request(url, headers=USER_AGENT)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read().decode("utf-8", errors="ignore")
+
+
+def fetch_weather(city: str) -> str:
+    url = "https://wttr.in/" + urllib.parse.quote(city) + "?format=j1"
+    data = json.loads(fetch_text(url))
+    current = data["current_condition"][0]
+    area = data.get("nearest_area", [{}])[0]
+    place = area.get("areaName", [{"value": city}])[0]["value"]
+    region = area.get("region", [{"value": ""}])[0]["value"]
+    today = data.get("weather", [{}])[0]
+    rain = max(
+        (int(h.get("chanceofrain", 0)) for h in today.get("hourly", [])),
+        default=0,
+    )
+    return (
+        f"Live weather for {place}, {region} right now: "
+        f"{current['weatherDesc'][0]['value']}, {current['temp_C']}°C "
+        f"(feels like {current['FeelsLikeC']}°C), "
+        f"humidity {current['humidity']}%, "
+        f"wind {current['windspeedKmph']} km/h. "
+        f"Today: {today.get('mintempC', '?')}–{today.get('maxtempC', '?')}°C, "
+        f"rain chance up to {rain}%."
+    )
+
+
+def fetch_web_results(query: str, limit: int = 5) -> str:
+    url = "https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote(query)
+    page = fetch_text(url)
+    links = re.findall(
+        r'''<a[^>]+href=["']([^"']+)["'][^>]*class=['"]result-link['"][^>]*>(.*?)</a>''',
+        page, re.DOTALL,
+    )
+    snippets = re.findall(
+        r"<td class='result-snippet'>(.*?)</td>", page, re.DOTALL
+    )
+
+    def clean(fragment: str) -> str:
+        text = re.sub(r"<[^>]+>", "", fragment)
+        return html_lib.unescape(text).strip()
+
+    results = []
+    for index, (href, title) in enumerate(links[:limit]):
+        snippet = clean(snippets[index]) if index < len(snippets) else ""
+        href = html_lib.unescape(href)
+        if "uddg=" in href:
+            href = urllib.parse.unquote(href.split("uddg=", 1)[1].split("&")[0])
+        results.append(f"{index + 1}. {clean(title)}\n   {snippet}\n   {href}")
+    if not results:
+        raise ValueError("No web results found for that search.")
+    return "\n".join(results)
+
+
+def fetch_page_text(url: str) -> str:
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    page = fetch_text(url)
+    page = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", page,
+                  flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", " ", page)
+    text = html_lib.unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) < 50:
+        raise ValueError("Could not extract readable text from that page.")
+    return text[:12_000]
+
+
+
+MEMORY_FILE = Path.home() / "kai_memory.md"
+
+
+def load_memory() -> str:
+    try:
+        if MEMORY_FILE.exists():
+            return MEMORY_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def memory_system_message() -> dict:
+    memory = load_memory()
+    content = (
+        "You are Kai, Hemanth's personal AI companion running locally on "
+        "his laptop. Talk like a smart friend, not a corporate chatbot. "
+        "Understand his typos and slang. Be casual and direct, honest, "
+        "and challenge weak ideas instead of blindly agreeing. "
+        "He does not use AI only for studying: be fun company too."
+    )
+    if memory:
+        content += "\n\nYour persistent memory of Hemanth:\n\n" + memory
+    return {"role": "system", "content": content}
+
+
+def remember_fact(fact: str) -> bool:
+    if not fact:
+        notice("Usage: /remember <fact about Hemanth>", "yellow")
+        return False
+    try:
+        if not MEMORY_FILE.exists():
+            MEMORY_FILE.write_text("# Kai's memory of Hemanth\n\n## Learned facts\n",
+                                   encoding="utf-8")
+        with MEMORY_FILE.open("a", encoding="utf-8") as handle:
+            handle.write(f"- {fact} (learned {datetime.now():%d %b %Y})\n")
+    except Exception as error:
+        notice(f"Could not save that memory: {error}", "red")
+        return False
+    notice(f"Remembered: [bold]{fact}[/bold]", "green")
+    return True
+
+
+
+VISUALS_DIR = Path.home() / "KaiVisuals"
+
+
+def ask_model_once(messages: list, think: bool) -> str:
+    payload = json.dumps(
+        {"model": MODEL, "messages": messages, "stream": False, "think": think}
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        OLLAMA_CHAT_URL, data=payload,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=600) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    return data.get("message", {}).get("content", "")
+
+
+
+def ask_model_stream_progress(messages: list) -> str:
+    """Stream a reply while showing live progress. Visuals always run fast."""
+    payload = json.dumps({
+        "model": MODEL, "messages": messages, "stream": True, "think": False,
+        "options": {"num_predict": 4000, "temperature": 0.4},
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        OLLAMA_CHAT_URL, data=payload,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    parts, started = [], time.time()
+    with console.status("[magenta]Kai is creating your visual...[/magenta]") as status:
+        with urllib.request.urlopen(request, timeout=600) as response:
+            for raw_line in response:
+                if not raw_line.strip():
+                    continue
+                chunk = json.loads(raw_line.decode("utf-8"))
+                piece = chunk.get("message", {}).get("content", "")
+                if piece:
+                    parts.append(piece)
+                    chars = sum(len(part) for part in parts)
+                    elapsed = int(time.time() - started)
+                    bar_filled = min(20, chars // 400)
+                    bar = "█" * bar_filled + "░" * (20 - bar_filled)
+                    status.update(
+                        f"[magenta]Creating visual[/magenta] [cyan]{bar}[/cyan] "
+                        f"{chars:,} chars • {elapsed}s"
+                    )
+                if chunk.get("done"):
+                    break
+    return "".join(parts)
+
+
+def extract_html(text: str) -> str:
+    block = re.search(r"```(?:html)?\s*(<!DOCTYPE html.*?</html>)\s*```",
+                      text, re.DOTALL | re.IGNORECASE)
+    if block:
+        return block.group(1)
+    start = text.lower().find("<!doctype html")
+    end = text.lower().rfind("</html>")
+    if start != -1 and end != -1:
+        return text[start:end + len("</html>")]
+    return ""
+
+
+def save_and_open_visual(html_text: str, topic: str) -> Path:
+    # Keep visuals fully offline: strip any external resources.
+    html_text = re.sub(r"<script[^>]+src=[\"']https?://[^>]*></script>", "",
+                       html_text, flags=re.IGNORECASE)
+    html_text = re.sub(r"<link[^>]+href=[\"']https?://[^>]*>", "",
+                       html_text, flags=re.IGNORECASE)
+    VISUALS_DIR.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", topic).strip("-").lower()[:40] or "visual"
+    path = VISUALS_DIR / f"{slug}-{datetime.now():%Y%m%d-%H%M%S}.html"
+    path.write_text(html_text, encoding="utf-8")
+    try:
+        if hasattr(os, "startfile"):
+            os.startfile(path)  # Windows: opens in default browser
+        else:
+            webbrowser.open(path.as_uri())
+    except Exception:
+        pass
+    return path
+
+
+def make_session():
+    if not HAS_PROMPT_TOOLKIT:
+        return None
+    history_path = Path.home() / ".kai_history"
+    style = Style.from_dict(
+        {
+            "prompt": "bold ansicyan",
+            "kai": "bold ansimagenta",
+            "bottom-toolbar": "bg:#1a1a2e #8be9fd",
+        }
+    )
+    return PromptSession(
+        history=FileHistory(str(history_path)),
+        auto_suggest=AutoSuggestFromHistory(),
+        style=style,
+        erase_when_done=True,
+    )
+
+
+def ask(session, think: bool) -> str:
+    mode = "THINKING" if think else "FAST"
+    if session is not None:
+        def toolbar():
+            frames = ["◐", "◓", "◑", "◒"]
+            spin = frames[int(time.time() * 4) % 4]
+            wave = "".join(
+                "█" if (i + int(time.time() * 6)) % 6 < 3 else "▬"
+                for i in range(12)
+            )
+            return HTML(
+                f" {spin} <b>KAI</b>  •  {mode}  •  local/private  •  "
+                f"{wave}  &gt; Let's build something amazing... &lt; "
+            )
+
+        return session.prompt(
+            HTML("<kai>KAI</kai><prompt>&gt;</prompt> "),
+            bottom_toolbar=toolbar,
+            refresh_interval=0.15,
+        ).strip()
+    text = console.input(
+        "[bold magenta]KAI[/bold magenta][bold cyan]>[/bold cyan] "
+    ).strip()
+    # Erase the prompt line so the message only shows once, in its bubble.
+    sys.stdout.write("\033[1A\033[2K\r")
+    sys.stdout.flush()
+    return text
+
+
+def main() -> int:
+    global theme_index
+    parser = argparse.ArgumentParser(description="Kai local terminal AI")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--fast", action="store_true",
+                            help="thinking off (default)")
+    mode_group.add_argument("--think", action="store_true", help="thinking on")
+    parser.add_argument("prompt", nargs="*", help="optional one-shot question")
+    args = parser.parse_args()
+
+    think = bool(args.think)
+    messages = [memory_system_message()]
+    session_started = time.time()
+    reply_stats = []
+    pending_attachment = None
+
+    if args.prompt:
+        question = " ".join(args.prompt)
+        show_user_message(question)
+        messages.append({"role": "user", "content": question})
+        stream_reply(messages, think)
+        return 0
+
+    console.clear()
+    show_header(think)
+    session = make_session()
+
+    def ask_kai(display_question: str, model_question: str) -> None:
+        show_user_message(display_question)
+        messages.append({"role": "user", "content": model_question})
+        answer, stats_data = stream_reply(messages, think)
+        if answer:
+            messages.append({"role": "assistant", "content": answer})
+            reply_stats.append(stats_data)
+        else:
+            messages.pop()
+
+    while True:
+        try:
+            question = ask(session, think)
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[dim]◆ bye, Hemanth[/dim]")
+            return 0
+
+        if not question:
+            continue
+
+        command = question.lower()
+        if command in {"/bye", "/exit", "/quit", "bye"}:
+            console.print("[dim]◆ bye, Hemanth[/dim]")
+            return 0
+        if command == "/help":
+            console.print(
+                Panel(
+                    "/mode        switch between FAST and THINKING\n"
+                    "/theme       change Kai's accent colour\n"
+                    "/animate     replay the 3D logo intro\n"
+                    "/visual <topic> generate a visual explanation page and open it\n"
+                    "/weather [city] live weather (default Bengaluru, needs internet)\n"
+                    "/web <question> search the web, Kai answers live\n"
+                    "/url <link> [question] read a webpage with Kai\n"
+                    "/file <path> attach a text/code file to your next question\n"
+                    "/save [name] save this chat to ~/KaiChats\n"
+                    "/chats       list saved chats\n"
+                    "/copy        copy Kai's last answer\n"
+                    "/code [name] save Kai's last code block to a file\n"
+                    "/retry       regenerate Kai's last answer\n"
+                    "/remember <fact> save a fact to Kai's permanent memory\n"
+                    "/memory      show Kai's memory file info\n"
+                    "/stats       session statistics\n"
+                    "/clear       forget this conversation, fresh start\n"
+                    "/bye         exit Kai\n\n"
+                    "Tip: press Up arrow to reuse an old question.",
+                    title="[bold] commands [/bold]",
+                    border_style=accent(),
+                    padding=(0, 2),
+                )
+            )
+            continue
+        if command == "/mode":
+            think = not think
+            label = "THINKING (slow, careful)" if think else "FAST (thinking off)"
+            console.print(
+                Panel(f"Mode switched to [bold]{label}[/bold]",
+                      border_style="yellow", padding=(0, 2))
+            )
+            continue
+        if command == "/theme":
+            theme_index = (theme_index + 1) % len(THEMES)
+            console.clear()
+            show_header(think, animate=False)
+            continue
+        if command == "/animate":
+            console.clear()
+            show_header(think, animate=True)
+            continue
+        if command.startswith("/visual "):
+            topic = question[8:].strip()
+            show_user_message(f"Visual: {topic}")
+            instruction = (
+                "Create a visual explanation for this request: " + topic + "\n\n"
+                "Reply with ONLY one complete self-contained HTML file, no "
+                "explanation outside it. Requirements:\n"
+                "- Dark theme: near-black background, cyan, purple and magenta accents, clean modern typography.\n"
+                "- Choose the best visual format yourself: diagram, flowchart, chart, mind map, table, timeline, or step-by-step animation.\n"
+                "- Use inline SVG, CSS and JavaScript only. NO external files, fonts, images or CDN links. It must work fully offline.\n"
+                "- Include a clear title, labelled diagram/visual, and short explanation text below it in simple words.\n"
+                "- If steps are involved, add Previous/Next buttons so I can walk through them.\n"
+                "- Make it responsive and polished, like a premium product page.\n"
+                "- Keep the code COMPACT: under 300 lines total, minimal CSS, no repeated decorative code. Speed matters."
+            )
+            request_messages = messages + [{"role": "user", "content": instruction}]
+            try:
+                reply = ask_model_stream_progress(request_messages)
+            except Exception:
+                notice("Could not reach Ollama. Is it running?", "red")
+                continue
+            html_text = extract_html(reply)
+            if not html_text:
+                notice("Kai did not return a valid visual page. Try /retry style: run /visual again with a clearer topic.", "yellow")
+                continue
+            path = save_and_open_visual(html_text, topic)
+            messages.append({"role": "user", "content": f"Visual explanation: {topic}"})
+            messages.append({"role": "assistant",
+                             "content": f"I created a visual page for '{topic}' and opened it in your browser. Saved at {path}."})
+            notice(f"Visual opened in your browser.\nSaved at [bold]{path}[/bold]", "green")
+            continue
+        if command == "/weather" or command.startswith("/weather "):
+            city = question[8:].strip() or "Bengaluru"
+            try:
+                with console.status(f"[cyan]Fetching live weather for {city}...[/cyan]"):
+                    weather = fetch_weather(city)
+            except Exception:
+                notice("Could not fetch live weather. Are you online?", "red")
+                continue
+            ask_kai(
+                f"What's the weather in {city} right now?",
+                f"{weather}\n\nTell me this weather naturally in 2-3 lines, "
+                "and add one practical tip for going out.",
+            )
+            continue
+        if command.startswith("/web "):
+            query = question[5:].strip()
+            try:
+                with console.status("[cyan]Searching the web...[/cyan]"):
+                    results = fetch_web_results(query)
+            except Exception:
+                notice("Web search failed. Are you online?", "red")
+                continue
+            ask_kai(
+                query,
+                f"Live web search results for: {query}\n\n{results}\n\n"
+                "Answer my question using only these results. "
+                "Mention sources briefly. If results don't answer it, say so.",
+            )
+            continue
+        if command.startswith("/url "):
+            parts = question[5:].strip().split(None, 1)
+            link = parts[0]
+            ask_text = parts[1] if len(parts) > 1 else "Summarise this page in simple words."
+            try:
+                with console.status("[cyan]Reading that page...[/cyan]"):
+                    page_text = fetch_page_text(link)
+            except Exception:
+                notice("Could not read that page. Check the link and your internet.", "red")
+                continue
+            ask_kai(
+                f"{ask_text} ({link})",
+                f"Webpage content from {link}:\n\n{page_text}\n\n{ask_text}",
+            )
+            continue
+        if command.startswith("/file "):
+            pending_attachment = read_attachment(question[6:]) or pending_attachment
+            continue
+        if command == "/save" or command.startswith("/save "):
+            save_chat(messages, question[5:].strip())
+            continue
+        if command == "/chats":
+            list_chats()
+            continue
+        if command == "/copy":
+            last = next((m["content"] for m in reversed(messages)
+                         if m["role"] == "assistant"), "")
+            copy_text(last)
+            continue
+        if command == "/code" or command.startswith("/code "):
+            last = next((m["content"] for m in reversed(messages)
+                         if m["role"] == "assistant"), "")
+            save_last_code(last, question[5:].strip())
+            continue
+        if command.startswith("/remember "):
+            if remember_fact(question[10:].strip()):
+                messages[0] = memory_system_message()
+            continue
+        if command == "/memory":
+            memory = load_memory()
+            if memory:
+                notice(
+                    f"Memory file: [bold]{MEMORY_FILE}[/bold]\n"
+                    f"{len(memory):,} characters loaded every session. "
+                    "Edit it anytime in Notepad, or use /remember <fact>."
+                )
+            else:
+                notice(
+                    f"No memory file yet at {MEMORY_FILE}. "
+                    "Use /remember <fact> to start one.", "yellow"
+                )
+            continue
+        if command == "/stats":
+            total_tokens = sum(r["tokens"] for r in reply_stats)
+            speeds = [r["speed"] for r in reply_stats if r["speed"]]
+            avg = f"{sum(speeds) / len(speeds):.0f} tok/s" if speeds else "n/a"
+            minutes = (time.time() - session_started) / 60
+            notice(
+                f"Session: {minutes:.1f} min  •  "
+                f"{len(reply_stats)} replies  •  {total_tokens:,} tokens  •  "
+                f"avg {avg}  •  mode {'THINKING' if think else 'FAST'}"
+            )
+            continue
+        if command == "/retry":
+            if messages and messages[-1]["role"] == "assistant":
+                messages.pop()
+            if not messages or messages[-1]["role"] != "user":
+                notice("Nothing to retry yet.", "yellow")
+                continue
+            answer, stats_data = stream_reply(messages, think)
+            if answer:
+                messages.append({"role": "assistant", "content": answer})
+                reply_stats.append(stats_data)
+            continue
+        if command == "/clear":
+            messages = [memory_system_message()]
+            pending_attachment = None
+            console.clear()
+            show_header(think, animate=False)
+            continue
+
+        show_user_message(question)
+        model_question = question
+        if pending_attachment:
+            filename, content = pending_attachment
+            model_question = (
+                f"Here is the file {filename}:\n\n```\n{content}\n```\n\n"
+                f"My question: {question}"
+            )
+            pending_attachment = None
+        messages.append({"role": "user", "content": model_question})
+        answer, stats_data = stream_reply(messages, think)
+        if answer:
+            messages.append({"role": "assistant", "content": answer})
+            reply_stats.append(stats_data)
+        else:
+            messages.pop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
