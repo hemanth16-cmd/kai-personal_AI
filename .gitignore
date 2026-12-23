@@ -1,0 +1,7 @@
+# Personal data — never commit
+kai_memory.md
+KaiChats/
+KaiVisuals/
+.env
+__pycache__/
+*.pyc
