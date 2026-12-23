@@ -10,7 +10,10 @@ A fully local AI companion with a beautiful terminal interface, powered by [Olla
 - **Chat-bubble terminal UI** — cyan YOU bubbles, magenta KAI panels, live tok/s stats
 - **Fast / thinking modes** — toggle reasoning on or off per message
 - **Persistent memory** — Kai loads `kai_memory.md` every session (`/remember`, `/memory`)
-- **Live info when online** — `/weather`, `/web <question>`, `/url <link>`
+- **Automatic browsing** — paste any link and Kai reads it (Google Drive/Docs links included); current-info questions (weather, news, prices) auto-search the web when online, fall back gracefully offline
+- **Phone companion** — `py kai.py --serve` gives a token-protected web chat for your phone, reachable anywhere via Tailscale
+- **Voice** — `/voice` speaks replies aloud (Windows SAPI, offline), `/listen` takes mic input
+- **Live info commands** — `/weather`, `/web <question>`, `/url <link>` manual overrides
 - **Visual explanations** — `/visual <topic>` generates an offline HTML diagram/flowchart page
 - **Session tools** — `/file`, `/save`, `/chats`, `/copy`, `/code`, `/retry`, `/stats`
 
