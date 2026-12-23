@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Kai v2 Final - a beautiful terminal interface for Hemanth's local Ollama model.
+Kai v2.1 - a beautiful terminal interface for Hemanth's local Ollama model.
 
 Usage:
     py kai.py --fast              # thinking off, everyday chat
@@ -233,7 +233,7 @@ def show_header(think: bool, animate: bool = True) -> None:
     info.add_column(style="rgb(168,85,247)")
     info.add_column(style="dim")
     info.add_column()
-    info.add_row("◉", "Model", Text("KAI Core v2 Final", style="bold white"))
+    info.add_row("◉", "Model", Text("KAI Core v2.1", style="bold white"))
     info.add_row("⚡", "Mode", Text(mode_label, style="white"))
     info.add_row("◎", "Access", Text("Local • Private", style="white"))
     info.add_row("☺", "Status", status)
@@ -553,6 +553,122 @@ def fetch_page_text(url: str) -> str:
 
 
 
+
+# ---------- Automatic browsing (v2.1) ----------
+# Kai now uses the internet by itself in normal chat:
+# pasted links are fetched, current-info questions trigger a web search.
+
+URL_PATTERN = re.compile(r"https?://[^\s<>\"']+|www\.[^\s<>\"']+")
+
+LIVE_INFO_PATTERN = re.compile(
+    r"\b(weather|temperature|rain|news|latest|today|tonight|tomorrow|"
+    r"current|currently|right now|price|cost of|score|who won|match|"
+    r"stock|share price|exchange rate|trending|release date|launched|"
+    r"this week|this month|happening|update on|updates on)\b",
+    re.IGNORECASE,
+)
+
+_online_cache = {"value": None, "checked_at": 0.0}
+
+
+def is_online() -> bool:
+    """Quick connectivity check, cached for 30 seconds."""
+    now = time.time()
+    if _online_cache["value"] is not None and now - _online_cache["checked_at"] < 30:
+        return _online_cache["value"]
+    try:
+        fetch_text("https://lite.duckduckgo.com/", timeout=4)
+        _online_cache.update(value=True, checked_at=now)
+    except Exception:
+        _online_cache.update(value=False, checked_at=now)
+    return _online_cache["value"]
+
+
+def extract_urls(text: str) -> list:
+    urls = []
+    for match in URL_PATTERN.findall(text):
+        url = match.rstrip(").,]")
+        if url.startswith("www."):
+            url = "https://" + url
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+def drive_direct_url(url: str) -> str:
+    """Convert Google Drive/Docs links into directly readable exports."""
+    doc = re.search(r"docs\.google\.com/document/d/([\w-]+)", url)
+    if doc:
+        return f"https://docs.google.com/document/d/{doc.group(1)}/export?format=txt"
+    sheet = re.search(r"docs\.google\.com/spreadsheets/d/([\w-]+)", url)
+    if sheet:
+        return f"https://docs.google.com/spreadsheets/d/{sheet.group(1)}/export?format=csv"
+    file_match = re.search(r"drive\.google\.com/file/d/([\w-]+)", url)
+    if file_match:
+        return f"https://drive.google.com/uc?export=download&id={file_match.group(1)}"
+    return url
+
+
+def build_live_context(question: str) -> str:
+    """Return live internet context for a normal chat message, or ''."""
+    urls = extract_urls(question)
+    wants_live = bool(LIVE_INFO_PATTERN.search(question))
+    if not urls and not wants_live:
+        return ""
+
+    if not is_online():
+        return (
+            "\n\n[System note: Hemanth appears to be OFFLINE right now, so "
+            "live internet data could not be fetched. Answer from your own "
+            "knowledge and briefly mention you could not check live.]"
+        )
+
+    chunks = []
+    if urls:
+        for url in urls[:2]:
+            if "drive.google.com/drive/folders" in url:
+                chunks.append(
+                    f"[System note: {url} is a Google Drive FOLDER link. "
+                    "Folder contents cannot be read directly; ask Hemanth to "
+                    "share the specific file link instead.]"
+                )
+                continue
+            try:
+                with console.status(f"[cyan]Kai is reading {url[:60]}...[/cyan]"):
+                    page_text = fetch_page_text(drive_direct_url(url))
+                chunks.append(f"Live content fetched from {url}:\n\n{page_text}")
+            except Exception:
+                chunks.append(
+                    f"[System note: could not fetch {url} — it may need "
+                    "login/permission, or be a binary file. Tell Hemanth "
+                    "plainly and ask him to check sharing settings.]"
+                )
+        return "\n\n" + "\n\n".join(chunks)
+
+    # Current-info question without a link.
+    if re.search(r"\b(weather|temperature|rain)\b", question, re.IGNORECASE):
+        city_match = re.search(r"\bin\s+([A-Za-z ]+?)(?:\?|$| today| tomorrow| now)",
+                               question, re.IGNORECASE)
+        city = city_match.group(1).strip() if city_match else "Bengaluru"
+        try:
+            with console.status(f"[cyan]Kai is checking live weather for {city}...[/cyan]"):
+                return "\n\n" + fetch_weather(city)
+        except Exception:
+            pass
+    try:
+        with console.status("[cyan]Kai is searching the web...[/cyan]"):
+            results = fetch_web_results(question)
+        return (
+            f"\n\nLive web search results:\n\n{results}\n\n"
+            "Answer using these results and mention sources briefly."
+        )
+    except Exception:
+        return (
+            "\n\n[System note: live web search failed. Answer from your "
+            "own knowledge and briefly mention you could not check live.]"
+        )
+
+
 MEMORY_FILE = Path.home() / "kai_memory.md"
 
 
@@ -572,7 +688,14 @@ def memory_system_message() -> dict:
         "his laptop. Talk like a smart friend, not a corporate chatbot. "
         "Understand his typos and slang. Be casual and direct, honest, "
         "and challenge weak ideas instead of blindly agreeing. "
-        "He does not use AI only for studying: be fun company too."
+        "He does not use AI only for studying: be fun company too. "
+        "IMPORTANT: you DO have internet access through automatic tools. "
+        "When Hemanth pastes a link or asks about current/live information, "
+        "the fetched page content or live search results are automatically "
+        "included in his message. NEVER claim you have no internet, no "
+        "browsing, or a security sandbox. If live data could not be fetched, "
+        "the message will say so; then answer from your own knowledge and "
+        "mention briefly that live data was unavailable."
     )
     if memory:
         content += "\n\nYour persistent memory of Hemanth:\n\n" + memory
@@ -746,7 +869,8 @@ def main() -> int:
     if args.prompt:
         question = " ".join(args.prompt)
         show_user_message(question)
-        messages.append({"role": "user", "content": question})
+        messages.append({"role": "user",
+                         "content": question + build_live_context(question)})
         stream_reply(messages, think)
         return 0
 
@@ -799,7 +923,8 @@ def main() -> int:
                     "/stats       session statistics\n"
                     "/clear       forget this conversation, fresh start\n"
                     "/bye         exit Kai\n\n"
-                    "Tip: press Up arrow to reuse an old question.",
+                    "Tip: just paste any link or ask about current things — "
+                    "Kai browses automatically when online. Up arrow reuses old questions.",
                     title="[bold] commands [/bold]",
                     border_style=accent(),
                     padding=(0, 2),
@@ -965,7 +1090,7 @@ def main() -> int:
             continue
 
         show_user_message(question)
-        model_question = question
+        model_question = question + build_live_context(question)
         if pending_attachment:
             filename, content = pending_attachment
             model_question = (
