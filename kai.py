@@ -829,7 +829,7 @@ def speak(text: str) -> None:
     _speech_queue.put(text)
 
 
-def listen_once() -> str:
+def record_and_transcribe(seconds: int = 8, quiet: bool = False) -> str:
     """Record from the mic and transcribe.
 
     Uses sounddevice (prebuilt wheels, no compiler needed) to record,
@@ -841,14 +841,14 @@ def listen_once() -> str:
         import sounddevice as sd
         import speech_recognition as sr
     except ImportError:
-        notice(
-            "Voice input needs three packages. Run this once in PowerShell:\n"
-            "[bold]py -m pip install SpeechRecognition sounddevice numpy[/bold]\n"
-            "Then restart Kai and use /listen again.", "yellow")
+        if not quiet:
+            notice(
+                "Voice input needs three packages. Run this once in PowerShell:\n"
+                "[bold]py -m pip install SpeechRecognition sounddevice numpy[/bold]\n"
+                "Then restart Kai and use /listen again.", "yellow")
         return ""
 
     sample_rate = 16000
-    seconds = 8
 
     # Pick the laptop mic array (WASAPI) over the default device, which
     # on many laptops is an empty headset jack that records silence.
@@ -871,13 +871,15 @@ def listen_once() -> str:
         pass
 
     try:
-        notice("Listening... speak now (8 seconds).", "magenta")
+        if not quiet:
+            notice(f"Listening... speak now ({seconds} seconds).", "magenta")
         recording = sd.rec(int(seconds * sample_rate),
                            samplerate=sample_rate, channels=channels,
                            dtype="int16", device=device)
         sd.wait()
     except Exception as error:
-        notice(f"Microphone problem: {error}", "red")
+        if not quiet:
+            notice(f"Microphone problem: {error}", "red")
         return ""
 
     # Keep only the loudest channel (arrays/jacks often have dead ones).
@@ -886,14 +888,13 @@ def listen_once() -> str:
         recording = recording[:, int(peaks.argmax())]
     recording = recording.reshape(-1, 1)
 
-    # Normalise quiet recordings so the recogniser can hear them,
-    # and report the mic level so silence is obvious.
     peak = int(abs(recording).max()) if recording.size else 0
-    notice(f"Mic level: {peak}/32767", "dim")
+    if not quiet:
+        notice(f"Mic level: {peak}/32767", "dim")
     if peak < 300:
-        notice("That was almost silent - wrong mic selected, muted, or "
-               "Windows mic privacy is blocking Python. Check Settings > "
-               "Privacy > Microphone, and your default input device.", "yellow")
+        if not quiet:
+            notice("That was almost silent - wrong mic selected, muted, or "
+                   "Windows mic privacy is blocking Python.", "yellow")
         return ""
     if peak < 12000:
         gain = 24000 / peak
@@ -903,13 +904,21 @@ def listen_once() -> str:
     audio = sr.AudioData(recording.tobytes(), sample_rate, 2)
     recogniser = sr.Recognizer()
     try:
+        if quiet:
+            return recogniser.recognize_google(
+                audio, language="en-IN").strip()
         with console.status("[magenta]Transcribing...[/magenta]"):
             return recogniser.recognize_google(
                 audio, language="en-IN").strip()
     except Exception:
-        notice("Could not understand that. Try again, a bit slower and "
-               "closer to the mic. (Voice input needs internet.)", "yellow")
+        if not quiet:
+            notice("Could not understand that. Try again, a bit slower and "
+                   "closer to the mic.", "yellow")
         return ""
+
+
+def listen_once() -> str:
+    return record_and_transcribe(seconds=8)
 
 VISUALS_DIR = Path.home() / "KaiVisuals"
 
@@ -1249,6 +1258,7 @@ def main() -> int:
                     "/voice       toggle Kai speaking replies aloud\n"
                     "/listen      speak to Kai with your microphone\n"
                     "/voices      list voices, /voice <number> to pick one\n"
+                    "/wake        wake-word mode: say Hey Kai\n"
                     "/theme       change Kai's accent colour\n"
                     "/animate     replay the 3D logo intro\n"
                     "/visual <topic> generate a visual explanation page and open it\n"
@@ -1305,6 +1315,33 @@ def main() -> int:
             notice(f"Voice output: [bold]{label}[/bold]", "magenta")
             if voice_on:
                 speak("Voice on. I am Kai, nice to meet you properly, Hemanth.")
+            continue
+        if command == "/wake":
+            notice("Wake mode ON. Say [bold]Hey Kai[/bold] anytime. "
+                   "Ctrl+C to exit wake mode.", "magenta")
+            speak("Wake mode on. Say Hey Kai whenever you need me.")
+            try:
+                while True:
+                    heard_chunk = record_and_transcribe(seconds=4, quiet=True)
+                    if heard_chunk:
+                        notice(f"Heard: {heard_chunk}", "dim")
+                    lowered = heard_chunk.lower()
+                    if any(phrase in lowered for phrase in
+                           ("hey kai", "hi kai", "hello kai", "ok kai",
+                            "okay kai", "hey guy", "hey k", "a kai",
+                            "hey khai", "hey ky", "kai")):
+                        speak("Yes Hemanth?")
+                        question = listen_once()
+                        if question:
+                            was_voice = voice_on
+                            voice_on = True
+                            ask_kai(question,
+                                    question + build_live_context(question))
+                            voice_on = was_voice
+                        notice("Wake mode still on. Say Hey Kai again, "
+                               "or Ctrl+C to exit.", "dim")
+            except KeyboardInterrupt:
+                notice("Wake mode OFF.", "magenta")
             continue
         if command == "/listen":
             heard = listen_once()
