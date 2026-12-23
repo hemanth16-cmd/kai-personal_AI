@@ -40,10 +40,18 @@ python kai.py
 
 Create a `kai_memory.md` next to `kai.py` with anything Kai should always know about you. It is loaded as a system message every session and is gitignored by default — your personal data never leaves your machine.
 
+## Phone companion
+
+```powershell
+py kai.py --serve
+```
+
+Open the printed URL on your phone (same Wi-Fi/hotspot, or replace the IP with your laptop's Tailscale IP to use it anywhere). The token changes every run — do not share the URL.
+
 ## Roadmap
 
-- [ ] Automatic browsing in normal chat (auto-detect links & current-info questions)
-- [ ] Phone companion via Tailscale
+- [x] Automatic browsing in normal chat (auto-detect links & current-info questions)
+- [x] Phone companion via Tailscale (`py kai.py --serve`, token-protected web chat)
 - [ ] Voice input/output
 
 ## License

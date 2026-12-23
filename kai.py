@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Kai v2.1 - a beautiful terminal interface for Hemanth's local Ollama model.
+Kai v2.2 - a beautiful terminal interface for Hemanth's local Ollama model.
 
 Usage:
     py kai.py --fast              # thinking off, everyday chat
@@ -18,6 +18,7 @@ import math
 import os
 import webbrowser
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -25,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from rich.columns import Columns
@@ -233,7 +235,7 @@ def show_header(think: bool, animate: bool = True) -> None:
     info.add_column(style="rgb(168,85,247)")
     info.add_column(style="dim")
     info.add_column()
-    info.add_row("◉", "Model", Text("KAI Core v2.1", style="bold white"))
+    info.add_row("◉", "Model", Text("KAI Core v2.2", style="bold white"))
     info.add_row("⚡", "Mode", Text(mode_label, style="white"))
     info.add_row("◎", "Access", Text("Local • Private", style="white"))
     info.add_row("☺", "Status", status)
@@ -802,6 +804,148 @@ def save_and_open_visual(html_text: str, topic: str) -> Path:
     return path
 
 
+
+# ---------- Phone companion server (v2.2) ----------
+# Run: py kai.py --serve   then open the printed URL on your phone
+# (same Wi-Fi, or anywhere via Tailscale). A random token protects it.
+
+PHONE_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kai</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:#0b0b14; color:#eee;
+         display:flex; flex-direction:column; height:100dvh; }
+  header { padding:14px 16px; font-weight:800; letter-spacing:2px;
+           background:linear-gradient(90deg,#a855f7,#3b82f6,#22d3ee);
+           -webkit-background-clip:text; background-clip:text; color:transparent;
+           font-size:22px; }
+  #chat { flex:1; overflow-y:auto; padding:8px 14px; display:flex;
+          flex-direction:column; gap:10px; }
+  .msg { max-width:86%; padding:10px 14px; border-radius:16px;
+         white-space:pre-wrap; line-height:1.45; font-size:15px; }
+  .you { align-self:flex-end; background:#0e3a45; border:1px solid #22d3ee; }
+  .kai { align-self:flex-start; background:#2a1038; border:1px solid #d946ef; }
+  form { display:flex; gap:8px; padding:12px; background:#12121f; }
+  input { flex:1; padding:12px; border-radius:12px; border:1px solid #444;
+          background:#1a1a2e; color:#fff; font-size:16px; }
+  button { padding:12px 18px; border:0; border-radius:12px; font-weight:700;
+           background:linear-gradient(90deg,#a855f7,#22d3ee); color:#fff; }
+</style></head><body>
+<header>KAI ◆</header>
+<div id="chat"><div class="msg kai">Yo Hemanth, Kai here. Ask me anything — links and live questions work too.</div></div>
+<form id="f"><input id="q" placeholder="Message Kai..." autocomplete="off">
+<button>Send</button></form>
+<script>
+const token = new URLSearchParams(location.search).get("token") || "";
+const chat = document.getElementById("chat");
+function add(text, cls) {
+  const d = document.createElement("div");
+  d.className = "msg " + cls; d.textContent = text;
+  chat.appendChild(d); chat.scrollTop = chat.scrollHeight;
+  return d;
+}
+document.getElementById("f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = document.getElementById("q");
+  const q = input.value.trim(); if (!q) return;
+  input.value = ""; add(q, "you");
+  const wait = add("Kai is typing...", "kai");
+  try {
+    const r = await fetch("/chat?token=" + encodeURIComponent(token), {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({message: q})
+    });
+    const data = await r.json();
+    wait.textContent = data.reply || data.error || "No reply.";
+  } catch (err) { wait.textContent = "Could not reach Kai on the laptop."; }
+  chat.scrollTop = chat.scrollHeight;
+});
+</script></body></html>"""
+
+
+def serve_phone(port: int = 8765) -> int:
+    token = secrets.token_urlsafe(12)
+    history = [memory_system_message()]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _authorised(self, parsed) -> bool:
+            given = urllib.parse.parse_qs(parsed.query).get("token", [""])[0].strip()
+            return secrets.compare_digest(given, token)
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/" or not self._authorised(parsed):
+                self.send_response(403); self.end_headers()
+                self.wfile.write(b"Forbidden. Open the full URL Kai printed.")
+                return
+            body = PHONE_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+
+        def do_POST(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/chat" or not self._authorised(parsed):
+                self.send_response(403); self.end_headers()
+                self.wfile.write(b'{"error": "Forbidden"}')
+                return
+            length = int(self.headers.get("Content-Length", 0))
+            try:
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                message = str(payload.get("message", "")).strip()
+            except Exception:
+                message = ""
+            if not message:
+                reply = {"error": "Empty message."}
+            else:
+                history.append({"role": "user",
+                                "content": message + build_live_context(message)})
+                try:
+                    answer = ask_model_once(history, think=False)
+                    history.append({"role": "assistant", "content": answer})
+                    reply = {"reply": answer}
+                except Exception:
+                    history.pop()
+                    reply = {"error": "Ollama is not reachable on the laptop. "
+                                      "Open the Ollama app and try again."}
+            body = json.dumps(reply).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+
+    import socket
+    local_ip = "127.0.0.1"
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.connect(("8.8.8.8", 80)); local_ip = probe.getsockname()[0]
+        probe.close()
+    except Exception:
+        pass
+
+    console.print(Panel(
+        f"Kai phone companion is running.\n\n"
+        f"On your phone (same Wi-Fi or Tailscale), open:\n"
+        f"[bold cyan]http://{local_ip}:{port}/?token={token}[/bold cyan]\n\n"
+        f"Via Tailscale, replace {local_ip} with your laptop's Tailscale IP "
+        f"(100.x.x.x). Keep this window open. Ctrl+C stops it.\n"
+        f"[dim]The token changes every run. Do not share the URL.[/dim]",
+        title="[bold bright_magenta] ◆ KAI phone companion [/bold bright_magenta]",
+        border_style="bright_magenta", padding=(1, 2)))
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        console.print("\n[dim]◆ phone companion stopped[/dim]")
+    return 0
+
+
 def make_session():
     if not HAS_PROMPT_TOOLKIT:
         return None
@@ -858,7 +1002,14 @@ def main() -> int:
                             help="thinking off (default)")
     mode_group.add_argument("--think", action="store_true", help="thinking on")
     parser.add_argument("prompt", nargs="*", help="optional one-shot question")
+    parser.add_argument("--serve", action="store_true",
+                        help="phone companion web server (Tailscale/Wi-Fi)")
+    parser.add_argument("--port", type=int, default=8765,
+                        help="port for --serve (default 8765)")
     args = parser.parse_args()
+
+    if args.serve:
+        return serve_phone(args.port)
 
     think = bool(args.think)
     messages = [memory_system_message()]
