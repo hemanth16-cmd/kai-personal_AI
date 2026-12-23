@@ -747,15 +747,42 @@ def remember_fact(fact: str) -> bool:
 SETTINGS_FILE = Path.home() / ".kai_settings.json"
 
 
-def _load_voice_setting() -> bool:
+def _load_settings() -> dict:
     try:
-        return bool(json.loads(SETTINGS_FILE.read_text(
-            encoding="utf-8")).get("voice_on", False))
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
     except Exception:
-        return False
+        return {}
 
 
-voice_on = _load_voice_setting()
+def _save_settings() -> None:
+    try:
+        SETTINGS_FILE.write_text(json.dumps(
+            {"voice_on": voice_on, "voice_name": voice_name}),
+            encoding="utf-8")
+    except Exception:
+        pass
+
+
+_settings = _load_settings()
+voice_on = bool(_settings.get("voice_on", False))
+voice_name = str(_settings.get("voice_name", ""))
+
+
+def list_voices() -> list:
+    """Installed Windows speech voices."""
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$s.GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name }"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            capture_output=True, text=True, timeout=15)
+        return [line.strip() for line in result.stdout.splitlines()
+                if line.strip()]
+    except Exception:
+        return []
 
 
 _speech_queue = None
@@ -775,7 +802,9 @@ def _speech_worker() -> None:
             script = (
                 "Add-Type -AssemblyName System.Speech; "
                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                "$s.Rate = 1; "
+                + (f"try {{ $s.SelectVoice('{voice_name}') }} catch {{}}; "
+                   if voice_name else "")
+                + "$s.Rate = 1; "
                 f"$s.Speak('{clean.replace(chr(39), chr(39) * 2)}')"
             )
             try:
@@ -1155,7 +1184,7 @@ def ask(session, think: bool) -> str:
 
 
 def main() -> int:
-    global theme_index, voice_on
+    global theme_index, voice_on, voice_name
     parser = argparse.ArgumentParser(description="Kai local terminal AI")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--fast", action="store_true",
@@ -1219,6 +1248,7 @@ def main() -> int:
                     "/mode        switch between FAST and THINKING\n"
                     "/voice       toggle Kai speaking replies aloud\n"
                     "/listen      speak to Kai with your microphone\n"
+                    "/voices      list voices, /voice <number> to pick one\n"
                     "/theme       change Kai's accent colour\n"
                     "/animate     replay the 3D logo intro\n"
                     "/visual <topic> generate a visual explanation page and open it\n"
@@ -1244,13 +1274,33 @@ def main() -> int:
                 )
             )
             continue
+        if command == "/voices":
+            voices = list_voices()
+            if voices:
+                listing = "\n".join(
+                    f"{i + 1}. {name}" + ("  <- current" if name == voice_name else "")
+                    for i, name in enumerate(voices))
+                notice(f"Installed voices:\n{listing}\n"
+                       "Pick one with /voice <number>, e.g. /voice 2", "magenta")
+            else:
+                notice("No Windows voices found.", "yellow")
+            continue
+        if command.startswith("/voice ") and command.split()[-1].isdigit():
+            voices = list_voices()
+            pick = int(command.split()[-1]) - 1
+            if 0 <= pick < len(voices):
+                voice_name = voices[pick]
+                voice_on = True
+                _save_settings()
+                notice(f"Kai's voice: [bold]{voice_name}[/bold]", "magenta")
+                speak(f"Hey Hemanth, this is my new voice. "
+                      f"I am {voice_name}. How do I sound?")
+            else:
+                notice("That number is not in the /voices list.", "yellow")
+            continue
         if command == "/voice":
             voice_on = not voice_on
-            try:
-                SETTINGS_FILE.write_text(
-                    json.dumps({"voice_on": voice_on}), encoding="utf-8")
-            except Exception:
-                pass
+            _save_settings()
             label = "ON - Kai will speak replies" if voice_on else "OFF"
             notice(f"Voice output: [bold]{label}[/bold]", "magenta")
             if voice_on:
