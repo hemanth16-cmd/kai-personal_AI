@@ -312,6 +312,7 @@ def stream_reply(messages: list, think: bool):
 
     thinking = ""
     answer = ""
+    speech_buffer = ""
     stats = ""
     stats_data = {"tokens": 0, "speed": 0.0, "elapsed": 0.0}
     started = time.time()
@@ -358,8 +359,24 @@ def stream_reply(messages: list, think: bool):
                         continue
                     message = chunk.get("message", {})
                     thinking += message.get("thinking", "") or ""
-                    answer += message.get("content", "") or ""
+                    piece = message.get("content", "") or ""
+                    answer += piece
+                    if voice_on and piece:
+                        speech_buffer += piece
+                        # Speak each finished sentence immediately,
+                        # while the rest is still typing.
+                        while True:
+                            match = re.search(r"[.!?\n]", speech_buffer)
+                            if not match or match.end() < 12:
+                                break
+                            sentence = speech_buffer[:match.end()]
+                            speech_buffer = speech_buffer[match.end():]
+                            if sentence.strip():
+                                speak(sentence)
                     if chunk.get("done"):
+                        if voice_on and speech_buffer.strip():
+                            speak(speech_buffer)
+                            speech_buffer = ""
                         elapsed = time.time() - started
                         eval_count = chunk.get("eval_count") or 0
                         eval_ns = chunk.get("eval_duration") or 0
@@ -727,31 +744,60 @@ def remember_fact(fact: str) -> bool:
 # /voice toggles Kai speaking replies aloud using Windows' built-in
 # speech engine (SAPI). No extra installs, works offline.
 
-voice_on = False
+SETTINGS_FILE = Path.home() / ".kai_settings.json"
+
+
+def _load_voice_setting() -> bool:
+    try:
+        return bool(json.loads(SETTINGS_FILE.read_text(
+            encoding="utf-8")).get("voice_on", False))
+    except Exception:
+        return False
+
+
+voice_on = _load_voice_setting()
+
+
+_speech_queue = None
+_speech_thread = None
+
+
+def _speech_worker() -> None:
+    while True:
+        text = _speech_queue.get()
+        if text is None:
+            return
+        clean = re.sub(r"```.*?```", " code block ", text, flags=re.DOTALL)
+        clean = re.sub(r"[*_`#>\[\]()]", "", clean)
+        clean = re.sub(r"https?://\S+", "link", clean)
+        clean = re.sub(r"\s+", " ", clean).strip()[:1200]
+        if clean:
+            script = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                "$s.Rate = 1; "
+                f"$s.Speak('{clean.replace(chr(39), chr(39) * 2)}')"
+            )
+            try:
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", script],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                pass
+        _speech_queue.task_done()
 
 
 def speak(text: str) -> None:
-    """Speak text aloud via Windows SAPI. Silent no-op elsewhere."""
-    clean = re.sub(r"```.*?```", " code block ", text, flags=re.DOTALL)
-    clean = re.sub(r"[*_`#>\[\]()]", "", clean)
-    clean = re.sub(r"https?://\S+", "link", clean)
-    clean = re.sub(r"\s+", " ", clean).strip()[:1200]
-    if not clean:
-        return
-    script = (
-        "Add-Type -AssemblyName System.Speech; "
-        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        "$s.Rate = 1; "
-        f"$s.Speak('{clean.replace(chr(39), chr(39) * 2)}')"
-    )
-    try:
-        subprocess.Popen(
-            ["powershell", "-NoProfile", "-Command", script],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        pass
-
+    """Queue text to be spoken aloud via Windows SAPI, in order."""
+    global _speech_queue, _speech_thread
+    if _speech_queue is None:
+        import queue as queue_module
+        import threading
+        _speech_queue = queue_module.Queue()
+        _speech_thread = threading.Thread(target=_speech_worker, daemon=True)
+        _speech_thread.start()
+    _speech_queue.put(text)
 
 
 def listen_once() -> str:
@@ -1150,8 +1196,6 @@ def main() -> int:
         if answer:
             messages.append({"role": "assistant", "content": answer})
             reply_stats.append(stats_data)
-            if voice_on:
-                speak(answer)
         else:
             messages.pop()
 
@@ -1202,6 +1246,11 @@ def main() -> int:
             continue
         if command == "/voice":
             voice_on = not voice_on
+            try:
+                SETTINGS_FILE.write_text(
+                    json.dumps({"voice_on": voice_on}), encoding="utf-8")
+            except Exception:
+                pass
             label = "ON - Kai will speak replies" if voice_on else "OFF"
             notice(f"Voice output: [bold]{label}[/bold]", "magenta")
             if voice_on:
@@ -1210,7 +1259,10 @@ def main() -> int:
         if command == "/listen":
             heard = listen_once()
             if heard:
+                was_voice = voice_on
+                voice_on = True  # voice question gets a voice answer
                 ask_kai(heard, heard + build_live_context(heard))
+                voice_on = was_voice
             continue
         if command == "/mode":
             think = not think
@@ -1384,8 +1436,6 @@ def main() -> int:
         if answer:
             messages.append({"role": "assistant", "content": answer})
             reply_stats.append(stats_data)
-            if voice_on:
-                speak(answer)
         else:
             messages.pop()
 
