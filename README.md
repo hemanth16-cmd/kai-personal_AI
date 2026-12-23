@@ -2,7 +2,7 @@
 
 A fully local AI companion with a beautiful terminal interface, powered by [Ollama](https://ollama.com) and Qwen 3.5 9B. No cloud, no subscriptions — your model, your machine, your data.
 
-![Kai boot screen](docs/screenshot.png)
+![Kai boot screen](docs/kai-boot.png)
 
 ## Features
 
